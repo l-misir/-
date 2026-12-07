@@ -1011,6 +1011,30 @@
         return !!(md && md.detail) && Object.keys(DETAIL_DEFAULT).some(k => (Number(md.detail[k]) || 0) > 0);
     }
 
+    // 数えていない項目（2026-12）: 推測に使わず、シートには空欄（＝記録なし）で保存する。代打ちなどで数えていない欄が
+    // 「0回」として推測に入り、設定1に大きく寄ったため（スター 3125G・ベル0回で設定1 91.67%）。0回の間だけ（数えたら使う）:
+    //   - 0回のままカウントロックした項目（打ち始め・G・BIG・REG は対象外。詳細記録 ON のスイカは画面に出ている「取得」のロック）
+    //   - シートで空欄だった項目（md.uncounted。実戦履歴の行・復元したデータ）
+    //   - ベルは 0回・通常時500G以上なら自動で（差枚のベルの補いと同じ決まり。数えて0回になることはまず無い。実戦履歴の 0 の行にも効く）
+    // 0回かどうかは合計（取得＋欠損）で見る（詳細記録で欠損を記録していればスイカは出ているので使う）
+    // BIG筐体ランプは5色すべて（1色だけのロックは誤タップよけ）、レトロは「発生」で見る（条件達成は当選履歴から自動で増える）。
+    // サイド・REG筐体ランプ・朝一は 0 なら元から推測に使っていないので対象外。
+    // 実戦履歴の行は今のロックを使わない（calculateAllHistoryRows が countLock を空にして calc する）
+    function uncountedItems(md, m) {
+        const c = md.cur;
+        const f = (md.uncounted && typeof md.uncounted === 'object') ? md.uncounted : {};
+        const zero = (k) => (Number(c[k]) || 0) === 0;
+        const det = data.detailMode;
+        const G = Math.max(0, (Number(c.g) || 0) - (Number(md.start && md.start.g) || 0));
+        return {
+            bell: zero('bell') && (!!f.bell || isLocked('bell') || G >= 500),
+            suika: zero('suika') && (!!f.suika || isLocked(det ? 'take-suika' : 'suika')),
+            suikaR: m === 'newking' && zero('suikaR') && (!!f.suikaR || isLocked(det ? 'take-suikaR' : 'suikaR')),
+            bigLamp: md.lamps.big.every(v => (Number(v) || 0) === 0) && (!!f.bigLamp || [0, 1, 2, 3, 4].every(i => isLocked('big' + i))),
+            retro: zero('retro') && (!!f.retro || isLocked('retro'))
+        };
+    }
+
     // 回転数・持ちコイン・欠損枚数。md: 機種データ、m: 機種、oneBet: 'predict' | 'actual'
     //   effG（分母に使う通常時G）: 予測値 = カウンター + 1枚掛けのゲーム数 × 2/3、実測値 = カウンター + 1枚掛けのゲーム数
     //   ボーナス中の欠損・純ハズレ（ニューキングは BT中のゲームも）は1回ごとにボーナスの G数 +1（その区間のスイカの分母にも）
@@ -1961,6 +1985,8 @@
                     md.lamps[t] = SINGLE_DEFAULT.lamps[t].map((z, i) => (arr[i] === undefined ? z : arr[i]));
                 });
                 if (typeof md.morning !== 'number') md.morning = -1;
+                // 数えていない項目の印（シートの空欄から。2026-12）。壊れた値は捨てる
+                if (md.uncounted !== undefined && (!md.uncounted || typeof md.uncounted !== 'object' || Array.isArray(md.uncounted))) delete md.uncounted;
                 normalizeDetail(md, m);
                 // 自動加算の導入前のデータは、今の当選履歴から数えた値を基準にする（読み込んだだけでは retro_d を変えない）
                 if (typeof md.retroAuto !== 'number') md.retroAuto = retroAutoCount(md.hits);
@@ -3157,6 +3183,8 @@
         const st = coinStats(d, data.machine, data.oneBet);
         const effG = st.effG; // BIG・REG・合算・ベルの分母（1枚掛けの補正込み）
         const totalG_disp = st.totalG;
+        const unc = uncountedItems(d, data.machine); // 数えていない項目は推測に使わない（2026-12）
+        const ones = () => pm.settings.map(() => 1);
 
         const rawB = calcLikelihoodInverse(effG, calcB, pm.b);
         const lB = rawB.map(v => Math.pow(v, w.b / 100));
@@ -3167,18 +3195,18 @@
         const rawG = calcLikelihoodInverse(effG, calcB + calcR, pm.gassan);
         const lG = rawG.map(v => Math.pow(v, w.gas / 100));
 
-        const rawBell = calcLikelihoodInverse(effG, c.bell, pm.bell);
+        const rawBell = unc.bell ? ones() : calcLikelihoodInverse(effG, c.bell, pm.bell);
         const lBell = rawBell.map(v => Math.pow(v, w.bell / 100));
-        
-        const rawSui = calcLikelihoodInverse(st.suiDenom, c.suika, pm.suika); // 区間の G数（欠損・純ハズレの +1 込み）
-        const lSui = rawSui.map(v => Math.pow(v, w.sui / 100)); 
-        
-        const rawRet = (c.retro_d > 0) ? calcLikelihoodInverse(c.retro_d, c.retro, pm.retro) : pm.settings.map(()=>1);
+
+        const rawSui = unc.suika ? ones() : calcLikelihoodInverse(st.suiDenom, c.suika, pm.suika); // 区間の G数（欠損・純ハズレの +1 込み）
+        const lSui = rawSui.map(v => Math.pow(v, w.sui / 100));
+
+        const rawRet = (c.retro_d > 0 && !unc.retro) ? calcLikelihoodInverse(c.retro_d, c.retro, pm.retro) : ones();
         const lRet = rawRet.map(v => Math.pow(v, w.ret / 100));
 
         let lSuiR = pm.settings.map(()=>1);
         let rawSuiR = null;
-        if(isNew) {
+        if(isNew && !unc.suikaR) {
             // 0回でも「出ていない」こと自体が推測材料になるため常に計算する
             rawSuiR = calcLikelihoodInverse(st.suiRDenom, c.suikaR, pm.suikaR);
             lSuiR = rawSuiR.map(v => Math.pow(v, (w.suiR || 0) / 100));
@@ -3195,11 +3223,11 @@
         }
 
         // 総合予測用のランプ計算
-        const rawBigL = calcBigLampLikelihood(bigLamps, pm.lampB, lampCalcB);
+        const rawBigL = unc.bigLamp ? ones() : calcBigLampLikelihood(bigLamps, pm.lampB, lampCalcB);
         const lBigL_multi = rawBigL.map(v => Math.pow(v, w.bl / 100));
         // 個別グラフ表示用のランプ計算
         const sumBigLamps = bigLamps.reduce((a,b)=>a+b,0);
-        const lBigL_indiv = calcLikelihoodInverse(lampCalcB, sumBigLamps, pm.blamp);
+        const lBigL_indiv = unc.bigLamp ? ones() : calcLikelihoodInverse(lampCalcB, sumBigLamps, pm.blamp);
 
         const rawSidL = calcMultiLikelihood(d.lamps.regS, pm.sideR);
         const lSidL = rawSidL.map(v => Math.pow(v, w.sl / 100));
@@ -3376,7 +3404,7 @@
             });
         });
 
-        rows.push({ id:'bl', lab: labels.bl, val:mkLmpT(bigLamps, pm, 'big'), l:lBigL_indiv, str:pm.blamp_str, hasColors: true, est: used('bl') });
+        rows.push({ id:'bl', lab: labels.bl, val:mkLmpT(bigLamps, pm, 'big'), l:lBigL_indiv, str:pm.blamp_str, hasColors: true, est: used('bl') && !unc.bigLamp });
         
         pm.labels.forEach((lab, i) => {
             let c_v = bigLamps[i];
@@ -3388,14 +3416,14 @@
                 val: `${c_v}回 <span class="white-txt">(${getP(c_v, lampCalcB, 2)})</span>`,
                 l: c_l,
                 str: pm.lampB_str[i],
-                est: used('bl'),
+                est: used('bl') && !unc.bigLamp,
                 isColorRow: true,
                 parent: 'bl'
             });
         });
 
         rows.push({ id:'rl', lab: labels.rl, val:mkLmpT(d.lamps.regT, pm, 'regT'), l:null, str:null, est: used('rl') });
-        rows.push({ id:'ret', lab: labels.ret, val:`${c.retro}回 <span class="white-txt">(${getP(c.retro, c.retro_d, 2)})</span>`, l:rawRet, str:pm.retro_str, est: used('ret') });
+        rows.push({ id:'ret', lab: labels.ret, val:`${c.retro}回 <span class="white-txt">(${getP(c.retro, c.retro_d, 2)})</span>`, l:rawRet, str:pm.retro_str, est: used('ret') && !unc.retro });
 
         const container = document.getElementById(prefix+'detail-rows');
         const interactive = !targetId; // 画像出力用テーブルにはイベントを付けない
@@ -3532,6 +3560,7 @@
         const dat = getData(), m = data.machine;
         const st = coinStats(dat, m, data.oneBet);
         const rec = detailRecorded(dat);
+        const unc = uncountedItems(dat, m); // 数えていない項目は空欄（2026-12。レトロは達成も発生も）
         const n = (x) => Number(x) || 0;
         return sheetColumns(m).map(c => {
             switch (c.t) {
@@ -3543,10 +3572,12 @@
                 case 'regG': return st.regGames;
                 case 'b': return st.B;
                 case 'r': return st.R;
-                case 'cur': return n(dat.cur[c.k]);
-                case 'take': return takeValue(dat, c.k, c.loss);
+                case 'cur':
+                    if ((c.k === 'bell' && unc.bell) || ((c.k === 'retro' || c.k === 'retro_d') && unc.retro)) return '';
+                    return n(dat.cur[c.k]);
+                case 'take': return unc[c.k] ? '' : takeValue(dat, c.k, c.loss);
                 case 'detail': return rec ? n(dat.detail[c.k]) : '';
-                case 'lamp': return n(dat.lamps[c.k][c.i]);
+                case 'lamp': return (c.k === 'big' && unc.bigLamp) ? '' : n(dat.lamps[c.k][c.i]);
                 case 'onebet': return data.oneBet === 'actual' ? '実測値' : '予測値';
                 case 'hits': return hitsToText(dat.hits);
                 default: return '';
@@ -3797,6 +3828,16 @@
             else if (c.t === 'lamp') dat.lamps[c.k][c.i] = num(x);
             else if (c.t === 'hits') dat.hits = textToHits(x);
         });
+        // 空欄＝数えていない（2026-12。uncountedItems）: ベル・BIGスイカ（ニューキングは REGスイカも）・レトロ発生・BIG筐体ランプ（5色とも空欄）。
+        // 今までの行はどれも数字なので何も外さない
+        const blank = (x) => x === '' || x == null;
+        const unc = {};
+        cols.forEach((c, i) => {
+            if ((c.t === 'cur' && (c.k === 'bell' || c.k === 'retro')) || c.t === 'take') { if (blank(v[i])) unc[c.k] = true; }
+        });
+        const bigIdx = cols.map((c, i) => (c.t === 'lamp' && c.k === 'big') ? i : -1).filter(i => i >= 0);
+        if (bigIdx.length && bigIdx.every(i => blank(v[i]))) unc.bigLamp = true;
+        if (Object.keys(unc).length) dat.uncounted = unc;
         normalizeDetail(dat, m);
         // レトロ達成はシートの値のまま（当選履歴から数えた数を基準にして、二重に足さない）
         dat.retroAuto = retroAutoCount(dat.hits);
@@ -3833,7 +3874,8 @@
             // 差し替えは同期区間だけに限定し、await 中（タップ操作が入りうる）には必ず元に戻っている
             const dat = machineDataFromRow(m, v);
             const real = data;
-            data = Object.assign({}, real, { machine: m, [m]: dat, oneBet: oneBetFromRow(v, m) || 'predict' });
+            // countLock は空に（数えていない項目は行の空欄で見る。今のロックを過去の行に効かせない。2026-12）
+            data = Object.assign({}, real, { machine: m, [m]: dat, oneBet: oneBetFromRow(v, m) || 'predict', countLock: {} });
             try { calc(); } catch(e) { console.error('calc error row', r.row, e); continue; }
             finally { data = real; }
             const lcr = lastCalcResult;
